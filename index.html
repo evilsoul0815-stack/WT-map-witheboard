@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WT Tactical Whiteboard</title>
+  <script src="https://unpkg.com/konva@9/konva.min.js"></script>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; background:#0b0f14; color:#e6edf3; }
+    .topbar { display:flex; gap:8px; flex-wrap:wrap; padding:10px; border-bottom:1px solid #1f2a37; background:#0f1621; align-items:center; }
+    .topbar button, .topbar select, .topbar input[type="color"]{
+      background:#111b28; color:#e6edf3; border:1px solid #253245; border-radius:10px; padding:8px 10px; cursor:pointer;
+    }
+    .topbar button:hover { background:#142235; }
+    .topbar button.active { outline:2px solid #3b82f6; }
+    .topbar .spacer { flex:1; }
+    .stageWrap { height: calc(100vh - 64px); }
+    #stage { width:100%; height:100%; }
+    .hint { opacity:.8; font-size:12px; padding:0 10px 10px; }
+    .kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border:1px solid #2b3b52; padding:2px 6px; border-radius:6px; background:#0b1420; }
+    input[type="file"]{ display:none; }
+    label.fileBtn{ background:#111b28; color:#e6edf3; border:1px solid #253245; border-radius:10px; padding:8px 10px; cursor:pointer; }
+    label.fileBtn:hover{ background:#142235; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <label class="fileBtn" title="Map-Hintergrund laden">
+      Map laden
+      <input id="bgFile" type="file" accept="image/*" />
+    </label>
+
+    <button id="toolSelect" class="active" title="V: Auswahl">Auswahl</button>
+    <button id="toolLine" title="L: Linie">Linie</button>
+    <button id="toolArrow" title="A: Pfeil">Pfeil</button>
+    <button id="toolText" title="T: Text">Text</button>
+
+    <select id="strokeWidth" title="Strichstärke">
+      <option value="3">3 px</option>
+      <option value="5" selected>5 px</option>
+      <option value="8">8 px</option>
+      <option value="12">12 px</option>
+    </select>
+
+    <input id="strokeColor" type="color" value="#ff3b30" title="Farbe" />
+
+    <button id="undoBtn" title="Ctrl+Z">Undo</button>
+    <button id="redoBtn" title="Ctrl+Y">Redo</button>
+
+    <div class="spacer"></div>
+
+    <button id="exportBtn" title="PNG exportieren">Export PNG</button>
+
+    <button id="saveBtn" title="Projekt als JSON speichern">Save JSON</button>
+    <label class="fileBtn" title="Projekt-JSON laden">
+      Load JSON
+      <input id="loadJsonFile" type="file" accept="application/json" />
+    </label>
+  </div>
+
+  <div class="hint">
+    Zoom: Mausrad • Pan: <span class="kbd">Space</span> + Drag • Objekte: anklicken & ziehen • Löschen: <span class="kbd">Del</span> •
+    Tools: <span class="kbd">V</span>/<span class="kbd">L</span>/<span class="kbd">A</span>/<span class="kbd">T</span>
+  </div>
+
+  <div class="stageWrap">
+    <div id="stage"></div>
+  </div>
+
+<script>
+(() => {
+  const container = document.getElementById('stage');
+
+  // ---- Stage / Layers
+  const stage = new Konva.Stage({
+    container: 'stage',
+    width: container.clientWidth,
+    height: container.clientHeight
+  });
+
+  const bgLayer = new Konva.Layer();
+  const drawLayer = new Konva.Layer();
+  stage.add(bgLayer);
+  stage.add(drawLayer);
+
+  let bgImageNode = null;
+
+  // Transformer for selection
+  const tr = new Konva.Transformer({
+    rotateEnabled: true,
+    enabledAnchors: ['top-left','top-right','bottom-left','bottom-right'],
+    boundBoxFunc: (oldBox, newBox) => {
+      // prevent too small
+      if (newBox.width < 10 || newBox.height < 10) return oldBox;
+      return newBox;
+    }
+  });
+  drawLayer.add(tr);
+
+  // ---- Resize handling
+  const resize = () => {
+    stage.width(container.clientWidth);
+    stage.height(container.clientHeight);
+    stage.draw();
+  };
+  window.addEventListener('resize', resize);
+
+  // ---- Tool state
+  const tools = { SELECT:'select', LINE:'line', ARROW:'arrow', TEXT:'text' };
+  let currentTool = tools.SELECT;
+
+  const setTool = (tool) => {
+    currentTool = tool;
+    document.querySelectorAll('.topbar button').forEach(b => b.classList.remove('active'));
+    if (tool === tools.SELECT) document.getElementById('toolSelect').classList.add('active');
+    if (tool === tools.LINE) document.getElementById('toolLine').classList.add('active');
+    if (tool === tools.ARROW) document.getElementById('toolArrow').classList.add('active');
+    if (tool === tools.TEXT) document.getElementById('toolText').classList.add('active');
+    // clear transformer selection if leaving select? keep it
+  };
+
+  document.getElementById('toolSelect').onclick = () => setTool(tools.SELECT);
+  document.getElementById('toolLine').onclick   = () => setTool(tools.LINE);
+  document.getElementById('toolArrow').onclick  = () => setTool(tools.ARROW);
+  document.getElementById('toolText').onclick   = () => setTool(tools.TEXT);
+
+  const strokeWidthEl = document.getElementById('strokeWidth');
+  const strokeColorEl = document.getElementById('strokeColor');
+
+  // ---- Undo/Redo via JSON snapshots (simple & reliable)
+  const undoStack = [];
+  const redoStack = [];
+  const snapshot = () => {
+    // store only drawLayer (background separately)
+    undoStack.push(drawLayer.toJSON());
+    if (undoStack.length > 80) undoStack.shift();
+    redoStack.length = 0;
+    updateUndoRedoButtons();
+  };
+
+  const restoreFromJSON = (json) => {
+    // Replace drawLayer contents
+    tr.nodes([]);
+    drawLayer.destroyChildren();
+    const newLayer = Konva.Node.create(json, null);
+    // newLayer is a Layer
+    newLayer.getChildren().forEach(node => drawLayer.add(node));
+    drawLayer.add(tr);
+    drawLayer.draw();
+  };
+
+  const updateUndoRedoButtons = () => {
+    document.getElementById('undoBtn').disabled = undoStack.length === 0;
+    document.getElementById('redoBtn').disabled = redoStack.length === 0;
+  };
+
+  const undo = () => {
+    if (!undoStack.length) return;
+    const current = drawLayer.toJSON();
+    redoStack.push(current);
+    const prev = undoStack.pop();
+    restoreFromJSON(prev);
+    updateUndoRedoButtons();
+  };
+
+  const redo = () => {
+    if (!redoStack.length) return;
+    const current = drawLayer.toJSON();
+    undoStack.push(current);
+    const next = redoStack.pop();
+    restoreFromJSON(next);
+    updateUndoRedoButtons();
+  };
+
+  document.getElementById('undoBtn').onclick = undo;
+  document.getElementById('redoBtn').onclick = redo;
+  updateUndoRedoButtons();
+
+  // ---- Background image load
+  document.getElementById('bgFile').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+
+      bgLayer.destroyChildren();
+      bgImageNode = new Konva.Image({ image: img, x: 0, y: 0 });
+      bgLayer.add(bgImageNode);
+
+      // Fit image to stage while preserving aspect
+      const fit = () => {
+        const sw = stage.width();
+        const sh = stage.height();
+        const iw = img.width;
+        const ih = img.height;
+
+        const scale = Math.min(sw / iw, sh / ih);
+        bgImageNode.scale({ x: scale, y: scale });
+        bgImageNode.position({ x: (sw - iw * scale) / 2, y: (sh - ih * scale) / 2 });
+        bgLayer.draw();
+      };
+      fit();
+      window.addEventListener('resize', fit, { once: true }); // refit on next resize once
+
+      stage.draw();
+    };
+    img.src = url;
+  });
+
+  // ---- Pan & Zoom (space+drag, wheel zoom)
+  let isSpaceDown = false;
+  let isPanning = false;
+  let panStart = null;
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') { isSpaceDown = true; }
+    // hotkeys
+    if (e.key === 'v' || e.key === 'V') setTool(tools.SELECT);
+    if (e.key === 'l' || e.key === 'L') setTool(tools.LINE);
+    if (e.key === 'a' || e.key === 'A') setTool(tools.ARROW);
+    if (e.key === 't' || e.key === 'T') setTool(tools.TEXT);
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      const nodes = tr.nodes();
+      if (nodes.length) {
+        snapshot();
+        nodes.forEach(n => n.destroy());
+        tr.nodes([]);
+        drawLayer.draw();
+      }
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') { isSpaceDown = false; isPanning = false; panStart = null; }
+  });
+
+  stage.on('mousedown touchstart', (e) => {
+    if (isSpaceDown) {
+      isPanning = true;
+      panStart = stage.getPointerPosition();
+      return;
+    }
+  });
+
+  stage.on('mousemove touchmove', (e) => {
+    if (!isPanning || !panStart) return;
+    const pos = stage.getPointerPosition();
+    const dx = pos.x - panStart.x;
+    const dy = pos.y - panStart.y;
+    panStart = pos;
+
+    // Move whole stage (both layers)
+    stage.x(stage.x() + dx);
+    stage.y(stage.y() + dy);
+    stage.batchDraw();
+  });
+
+  stage.on('mouseup touchend', () => {
+    if (isPanning) { isPanning = false; panStart = null; }
+  });
+
+  stage.on('wheel', (e) => {
+    e.evt.preventDefault();
+    const scaleBy = 1.05;
+    const oldScale = stage.scaleX();
+    const pointer = stage.getPointerPosition();
+
+    const mousePointTo = {
+      x: (pointer.x - stage.x()) / oldScale,
+      y: (pointer.y - stage.y()) / oldScale,
+    };
+
+    const direction = e.evt.deltaY > 0 ? -1 : 1;
+    const newScale = direction > 0 ? oldScale * scaleBy : oldScale / scaleBy;
+
+    stage.scale({ x: newScale, y: newScale });
+
+    const newPos = {
+      x: pointer.x - mousePointTo.x * newScale,
+      y: pointer.y - mousePointTo.y * newScale,
+    };
+    stage.position(newPos);
+    stage.batchDraw();
+  });
+
+  // ---- Drawing logic (line/arrow)
+  let isDrawing = false;
+  let currentShape = null;
+
+  const getStroke = () => ({
+    stroke: strokeColorEl.value,
+    strokeWidth: Number(strokeWidthEl.value),
+    lineCap: 'round',
+    lineJoin: 'round'
+  });
+
+  const deselect = () => {
+    tr.nodes([]);
+    drawLayer.draw();
+  };
+
+  stage.on('mousedown touchstart', (e) => {
+    if (isSpaceDown) return; // panning already handled
+
+    const clickedOnEmpty = e.target === stage || e.target === bgImageNode;
+    if (currentTool === tools.SELECT) {
+      if (clickedOnEmpty) deselect();
+      return;
+    }
+
+    // For drawing tools, if clicking existing shape, don't start drawing
+    if (!clickedOnEmpty && e.target.getParent() !== bgLayer) return;
+
+    const pos = stage.getPointerPosition();
+    isDrawing = true;
+
+    if (currentTool === tools.LINE) {
+      currentShape = new Konva.Line({
+        points: [pos.x, pos.y, pos.x, pos.y],
+        ...getStroke()
+      });
+      currentShape.draggable(true);
+      drawLayer.add(currentShape);
+      drawLayer.draw();
+    }
+
+    if (currentTool === tools.ARROW) {
+      currentShape = new Konva.Arrow({
+        points: [pos.x, pos.y, pos.x, pos.y],
+        ...getStroke(),
+        pointerLength: 14,
+        pointerWidth: 14
+      });
+      currentShape.draggable(true);
+      drawLayer.add(currentShape);
+      drawLayer.draw();
+    }
+
+    if (currentTool === tools.TEXT) {
+      const text = prompt('Text eingeben:');
+      if (text && text.trim()) {
+        snapshot();
+        const t = new Konva.Text({
+          x: pos.x,
+          y: pos.y,
+          text: text.trim(),
+          fontSize: 22,
+          fill: strokeColorEl.value,
+          draggable: true
+        });
+        drawLayer.add(t);
+        drawLayer.draw();
+      }
+      isDrawing = false;
+      currentShape = null;
+    }
+  });
+
+  stage.on('mousemove touchmove', () => {
+    if (!isDrawing || !currentShape) return;
+    const pos = stage.getPointerPosition();
+    const pts = currentShape.points().slice();
+    pts[2] = pos.x;
+    pts[3] = pos.y;
+    currentShape.points(pts);
+    drawLayer.batchDraw();
+  });
+
+  stage.on('mouseup touchend', () => {
+    if (!isDrawing) return;
+    isDrawing = false;
+
+    if (currentShape) {
+      snapshot();
+      currentShape = null;
+    }
+  });
+
+  // ---- Selection behavior
+  stage.on('click tap', (e) => {
+    if (currentTool !== tools.SELECT) return;
+    if (e.target === stage || e.target === bgImageNode) return;
+
+    // only select items in drawLayer
+    if (e.target.getParent() === bgLayer) return;
+
+    tr.nodes([e.target]);
+    drawLayer.draw();
+  });
+
+  // When transform or drag ends -> snapshot
+  drawLayer.on('dragend transformend', (e) => {
+    if (e.target === tr) return;
+    snapshot();
+  });
+
+  // ---- Export PNG
+  document.getElementById('exportBtn').onclick = () => {
+    // Temporarily reset stage position/scale? No: export exactly what you see.
+    const uri = stage.toDataURL({ pixelRatio: 2 });
+    const a = document.createElement('a');
+    a.download = 'wt-tactics.png';
+    a.href = uri;
+    a.click();
+  };
+
+  // ---- Save/Load JSON project (includes background as dataURL if present)
+  const fileDownload = (name, text) => {
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.download = name;
+    a.href = url;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  document.getElementById('saveBtn').onclick = async () => {
+    const project = {
+      version: 1,
+      stage: {
+        x: stage.x(), y: stage.y(),
+        scaleX: stage.scaleX(), scaleY: stage.scaleY(),
+        width: stage.width(), height: stage.height()
+      },
+      drawLayer: JSON.parse(drawLayer.toJSON()),
+      background: null
+    };
+
+    if (bgImageNode && bgImageNode.image()) {
+      // Convert background image to dataURL (safe for portability)
+      const tmp = document.createElement('canvas');
+      tmp.width = bgImageNode.image().width;
+      tmp.height = bgImageNode.image().height;
+      const ctx = tmp.getContext('2d');
+      ctx.drawImage(bgImageNode.image(), 0, 0);
+      project.background = {
+        dataURL: tmp.toDataURL('image/png')
+      };
+    }
+
+    fileDownload('wt-tactics.json', JSON.stringify(project, null, 2));
+  };
+
+  document.getElementById('loadJsonFile').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const project = JSON.parse(reader.result);
+
+        // background
+        bgLayer.destroyChildren();
+        bgImageNode = null;
+
+        if (project.background?.dataURL) {
+          const img = new Image();
+          img.onload = () => {
+            bgImageNode = new Konva.Image({ image: img, x: 0, y: 0 });
+            bgLayer.add(bgImageNode);
+
+            // Fit to stage
+            const sw = stage.width();
+            const sh = stage.height();
+            const scale = Math.min(sw / img.width, sh / img.height);
+            bgImageNode.scale({ x: scale, y: scale });
+            bgImageNode.position({ x: (sw - img.width * scale) / 2, y: (sh - img.height * scale) / 2 });
+            bgLayer.draw();
+          };
+          img.src = project.background.dataURL;
+        } else {
+          bgLayer.draw();
+        }
+
+        // restore draw layer
+        if (project.drawLayer) {
+          // project.drawLayer is a Konva JSON object; rebuild by creating a layer, then move children
+          tr.nodes([]);
+          drawLayer.destroyChildren();
+          const rebuilt = Konva.Node.create(project.drawLayer, null);
+          rebuilt.getChildren().forEach(node => drawLayer.add(node));
+          drawLayer.add(tr);
+          drawLayer.draw();
+        }
+
+        // stage view
+        if (project.stage) {
+          stage.position({ x: project.stage.x ?? 0, y: project.stage.y ?? 0 });
+          stage.scale({ x: project.stage.scaleX ?? 1, y: project.stage.scaleY ?? 1 });
+        }
+
+        // reset history
+        undoStack.length = 0;
+        redoStack.length = 0;
+        updateUndoRedoButtons();
+      } catch (err) {
+        alert('JSON konnte nicht geladen werden: ' + err.message);
+      }
+    };
+    reader.readAsText(file);
+  });
+
+  // initial snapshot baseline (optional)
+  snapshot();
+})();
+</script>
+</body>
+</html>
